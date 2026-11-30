@@ -49,6 +49,9 @@ from .const import (
     CONF_SAFETY_HIGH_TEMP_C,
     CONF_SAFETY_LOW_RH_PCT,
     CONF_SAFETY_LOW_TEMP_C,
+    CONF_TENT_MODE,
+    TENT_MODE_FULL,
+    TENT_MODE_MONITOR,
     CONF_THERMAL_RUNAWAY_C,
     CONF_TOPOLOGY,
     CONF_UPPER_HUMIDITY_OFFSET,
@@ -154,6 +157,7 @@ VPD_ASSIST_STEP_C: float = 0.3       # Per-tick bias step applied to effective t
 VPD_ASSIST_MAX_BIAS_C: float = 1.5   # Maximum single-tick bias magnitude
 THERMAL_PURGE_MARGIN_C: float = 1.5      # °C band below thermal_runaway_c where purge ramps
 THERMAL_PURGE_SLOPE_TRIGGER: float = 0.5  # °C/min rising trend that activates purge earlier
+COLD_EMERGENCY_RECOVERY_C: float = 1.0    # °C above the low ceiling needed to leave a cold emergency
 
 # ── Actuator command retry policy ──────────────────────────────────────────────
 # Up to 2 retries (3 attempts total) with a short backoff, covering a one-off
@@ -836,25 +840,55 @@ class ClimateEngine:
             threshold,
         )
 
+        # Light: fully off, and hold it off — the schedule runs before the
+        # engine each tick and would otherwise re-light it every tick.
         grow_light = self._get(CONF_ZONE2_GROW_LIGHT)
+        self._coord._light_safety_cap_pct = 0.0
         await self._set_light_intensity(grow_light, 0.0, role="grow_light")
         self._coord.light_intensity_pct = 0.0
 
-        # Kill all Zone 1 heaters (discrete + backup)
+        # All heating off (discrete + backup, both zones).
         await self._set_switch(self._get(CONF_ZONE1_HEATER), False, role="zone1_heater")
         await self._set_switch(self._get(CONF_ZONE1_BACKUP_HEATER), False, role="zone1_backup_heater")
         await self._set_switch(self._get(CONF_ZONE2_HEATER), False, role="zone2_heater")
-        # Turn off both reverse-cycle units
-        await self._set_reverse_cycle(self._get(CONF_ZONE1_REVERSE_CYCLE), None, role="zone1_ac")
-        await self._set_reverse_cycle(self._get(CONF_ZONE2_REVERSE_CYCLE), None, role="zone2_ac")
 
-        if not self._coord._thermal_runaway_alerted:
+        # Cooling on: reverse-cycle units are switched from heat to COOL (not
+        # turned off), and discrete AC units are turned on. This deliberately
+        # ignores the anti-short-cycle dwell — above the hard ceiling the
+        # plants matter more than compressor wear.
+        dwell_overridden: list[str] = []
+        for zone_label, rc_key, ac_key in (
+            ("zone1", CONF_ZONE1_REVERSE_CYCLE, CONF_ZONE1_AC),
+            ("zone2", CONF_ZONE2_REVERSE_CYCLE, CONF_ZONE2_AC),
+        ):
+            rc_id = self._get(rc_key)
+            ac_id = self._get(ac_key)
+            if rc_id or ac_id:
+                if not self._compressor_allowed(f"{zone_label}_ac"):
+                    dwell_overridden.append(zone_label)
+                    _LOGGER.warning(
+                        "Helix Cultivate: thermal runaway — overriding the "
+                        "anti-short-cycle dwell to force %s cooling on.",
+                        zone_label,
+                    )
+            if rc_id:
+                await self._set_reverse_cycle(rc_id, HVAC_MODE_COOL, role=f"{zone_label}_ac")
+            if ac_id and ac_id != rc_id:
+                await self._set_switch(ac_id, True, role=f"{zone_label}_ac")
+
+        if not getattr(self._coord, "_thermal_runaway_alerted", False):
             await self._coord._notify_critical(
                 title="Helix Cultivate — Thermal Runaway Alert",
                 message=(
                     f"Canopy temperature ({canopy_temp:.1f}°C) exceeded thermal runaway "
-                    f"guard ({threshold:.1f}°C). Grow light cut to 0%, exhaust forced to 100%. "
-                    "All heaters killed. Check environment immediately."
+                    f"guard ({threshold:.1f}°C). Grow light off, all heaters off, "
+                    "cooling forced on (reverse-cycle units switched to cool), "
+                    "exhaust forced to 100%. Check environment immediately."
+                    + (
+                        " WARNING: compressor short-cycle protection was "
+                        f"overridden for {', '.join(dwell_overridden)}."
+                        if dwell_overridden else ""
+                    )
                 ),
                 level="critical",
             )
@@ -871,6 +905,163 @@ class ClimateEngine:
             )
             self._coord._thermal_runaway_alerted = True
 
+        return True
+
+    # ── Tent mode (control vs monitor-only) ───────────────────────────────────
+
+    def _tent_controlled(self) -> bool:
+        """True when Helix may drive the tent's gear (Full control)."""
+        return self._get(CONF_TENT_MODE, TENT_MODE_FULL) != TENT_MODE_MONITOR
+
+    async def _handle_tent_monitor_alerts(self, canopy_temp: float) -> None:
+        """Monitor-only mode: warn about a hot or cold tent, change nothing.
+
+        Uses the same hard ceilings as full control (thermal runaway on the
+        hot side, the low safety ceiling on the cold side) but only notifies
+        — once per episode, with the same 1 °C recovery band on the cold side
+        — so the tent's own sensors give an earlier warning than the
+        AC Infinity cloud polling does. No appliance is touched.
+        """
+        hot_limit = self._thermal_runaway_threshold()
+        low = float(self._get(CONF_SAFETY_LOW_TEMP_C, DEFAULT_SAFETY_LOW_TEMP_C))
+        exhaust_id = self._get(CONF_EXHAUST_FAN)
+        override_active = bool(getattr(self._coord, "_tent_exhaust_override_active", False))
+
+        # The one exception to Monitor-only: a hot runaway forces the mapped
+        # exhaust fan to 100% (overriding AC Infinity), held until the tent
+        # has cooled 1 °C below the ceiling so it can't flap at the edge.
+        # The fan's prior state is remembered and put back on release.
+        hot_now = canopy_temp >= hot_limit or (
+            override_active and canopy_temp >= hot_limit - COLD_EMERGENCY_RECOVERY_C
+        )
+        if hot_now and exhaust_id:
+            if not override_active:
+                prior = self._coord.hass.states.get(exhaust_id)
+                self._coord._tent_exhaust_prior = (
+                    {
+                        "state": getattr(prior, "state", None),
+                        "percentage": (getattr(prior, "attributes", None) or {}).get("percentage"),
+                    }
+                    if prior is not None else None
+                )
+                self._coord._tent_exhaust_override_active = True
+                override_active = True
+            await self._set_fan_pct(exhaust_id, 100.0, role="exhaust")
+        elif override_active:
+            prior = getattr(self._coord, "_tent_exhaust_prior", None) or {}
+            if prior.get("state") == "off":
+                await self._set_fan_pct(exhaust_id, 0.0, role="exhaust")
+            elif prior.get("percentage") is not None:
+                await self._set_fan_pct(exhaust_id, float(prior["percentage"]), role="exhaust")
+            else:
+                _LOGGER.warning(
+                    "Helix Cultivate: tent cooled — releasing the exhaust override but "
+                    "the fan's previous speed is unknown; check the AC Infinity mode."
+                )
+            self._coord._tent_exhaust_override_active = False
+            self._coord._tent_exhaust_prior = None
+
+        if canopy_temp >= hot_limit:
+            if not getattr(self._coord, "_tent_hot_alerted", False):
+                acted = (
+                    "Helix forced the exhaust fan to 100% (overriding AC Infinity) and "
+                    "will hold it until the tent cools; nothing else was changed."
+                    if exhaust_id else
+                    "Helix has NOT changed anything (no exhaust fan is mapped)."
+                )
+                await self._coord._notify_critical(
+                    title="Helix Cultivate — Tent Too Hot (monitor only)",
+                    message=(
+                        f"Tent temperature {canopy_temp:.1f}°C is at or above the "
+                        f"thermal runaway ceiling ({hot_limit:.1f}°C). Tent mode is "
+                        f"Monitor only. {acted} Check the tent."
+                    ),
+                    level="critical",
+                )
+                self._coord._tent_hot_alerted = True
+        elif canopy_temp < hot_limit - COLD_EMERGENCY_RECOVERY_C:
+            self._coord._tent_hot_alerted = False
+
+        if canopy_temp <= low:
+            if not getattr(self._coord, "_tent_cold_alerted", False):
+                await self._coord._notify_critical(
+                    title="Helix Cultivate — Tent Too Cold (monitor only)",
+                    message=(
+                        f"Tent temperature {canopy_temp:.1f}°C is at or below the "
+                        f"low safety ceiling ({low:.1f}°C). Tent mode is Monitor only, "
+                        "so Helix has NOT changed anything. Check the tent."
+                    ),
+                    level="critical",
+                )
+                self._coord._tent_cold_alerted = True
+        elif canopy_temp >= low + COLD_EMERGENCY_RECOVERY_C:
+            self._coord._tent_cold_alerted = False
+
+    # ── Cold emergency (low safety ceiling) ───────────────────────────────────
+
+    async def _handle_cold_emergency(self, canopy_temp: float) -> bool:
+        """Respond to canopy temperature at or below the low safety ceiling.
+
+        Mirror image of thermal runaway: all heating forced on at full
+        (heaters on, reverse-cycle units switched to HEAT), discrete AC off,
+        and the grow light held at its current level so it is never raised
+        while the room is cold. Exhaust is held at its minimum by the caller.
+
+        Uses a hysteresis band (COLD_EMERGENCY_RECOVERY_C) so a reading that
+        hovers around the ceiling does not flap the heaters. Notifies once
+        per episode. Returns True while the emergency is active.
+        """
+        low = float(self._get(CONF_SAFETY_LOW_TEMP_C, DEFAULT_SAFETY_LOW_TEMP_C))
+        active = bool(getattr(self._coord, "_cold_emergency_active", False))
+        if active:
+            if canopy_temp >= low + COLD_EMERGENCY_RECOVERY_C:
+                self._coord._cold_emergency_active = False
+                self._coord._cold_emergency_alerted = False
+                return False
+        elif canopy_temp > low:
+            return False
+
+        _LOGGER.warning(
+            "Helix Cultivate: COLD EMERGENCY — canopy %.1f°C <= %.1f°C low ceiling. "
+            "Forcing all heating on; light will not be raised.",
+            canopy_temp, low,
+        )
+        self._coord._cold_emergency_active = True
+
+        # Hold the light at (at most) its current level.
+        applied = float(getattr(self._coord, "_light_applied_pct", 0.0) or 0.0)
+        cap = self._coord._light_safety_cap_pct
+        self._coord._light_safety_cap_pct = applied if cap is None else min(cap, applied)
+
+        # Heating: everything on.
+        await self._set_switch(self._get(CONF_ZONE1_HEATER), True, role="zone1_heater")
+        await self._set_switch(self._get(CONF_ZONE1_BACKUP_HEATER), True, role="zone1_backup_heater")
+        await self._set_switch(self._get(CONF_ZONE2_HEATER), True, role="zone2_heater")
+        for zone_label, rc_key, ac_key in (
+            ("zone1", CONF_ZONE1_REVERSE_CYCLE, CONF_ZONE1_AC),
+            ("zone2", CONF_ZONE2_REVERSE_CYCLE, CONF_ZONE2_AC),
+        ):
+            rc_id = self._get(rc_key)
+            ac_id = self._get(ac_key)
+            if rc_id:
+                await self._set_reverse_cycle(rc_id, HVAC_MODE_HEAT, role=f"{zone_label}_ac")
+            if ac_id and ac_id != rc_id:
+                if self._entity_is_on(ac_id):
+                    self._record_compressor_off(f"{zone_label}_ac")
+                await self._set_switch(ac_id, False, role=f"{zone_label}_ac")
+
+        if not getattr(self._coord, "_cold_emergency_alerted", False):
+            await self._coord._notify_critical(
+                title="Helix Cultivate — Cold Emergency",
+                message=(
+                    f"Canopy temperature ({canopy_temp:.1f}°C) fell to the low safety "
+                    f"ceiling ({low:.1f}°C). All heating forced on, reverse-cycle "
+                    "units switched to heat, grow light will not be raised. "
+                    "Check environment."
+                ),
+                level="critical",
+            )
+            self._coord._cold_emergency_alerted = True
         return True
 
     # ── High-temperature graduated light dimming (Part 3.1) ───────────────────
@@ -1204,6 +1395,7 @@ class ClimateEngine:
         lights_on: bool,
         thermal_runaway: bool,
         dew_point_risk: bool = False,
+        cold_emergency: bool = False,
     ) -> float:
         """Compute and apply exhaust fan percentage. Returns the applied %."""
         exhaust_id: Optional[str] = self._get(CONF_EXHAUST_FAN)
@@ -1219,6 +1411,11 @@ class ClimateEngine:
             # forces exhaust to 100% regardless of anything below.
             await self._set_fan_pct(exhaust_id, 100.0, role="exhaust")
             return 100.0
+
+        if cold_emergency:
+            # Cold emergency: stop pulling cold air through — hold the minimum.
+            await self._set_fan_pct(exhaust_id, min_pct, role="exhaust")
+            return min_pct
 
         if sensor_dropout:
             await self._set_fan_pct(
@@ -2267,7 +2464,14 @@ class ClimateEngine:
         # ── Thermal runaway guard ──────────────────────────────────────────────
         canopy_temp = upper_temp  # primary canopy reference
         thermal_runaway = False
-        if canopy_temp is not None:
+        tent_controlled = self._tent_controlled()
+        if not tent_controlled:
+            # Monitor-only: watch the tent's own sensors and warn, but never
+            # drive any tent gear (and no emergency overrides of it either).
+            if canopy_temp is not None:
+                await self._handle_tent_monitor_alerts(canopy_temp)
+            self._coord._light_safety_cap_pct = None
+        if tent_controlled and canopy_temp is not None:
             thermal_runaway = await self._handle_thermal_runaway(canopy_temp)
             # 3.1: soft intermediate dim step, strictly below the hard
             # cutoff above — only when the hard cutoff hasn't already
@@ -2276,11 +2480,23 @@ class ClimateEngine:
             if not thermal_runaway:
                 await self._handle_light_high_temp_dim(canopy_temp)
 
+        # Cold side of the safety ceiling (mirror of thermal runaway). Never
+        # evaluated together with runaway: the hard-hot response always wins.
+        cold_emergency = False
+        if tent_controlled and canopy_temp is not None:
+            if not thermal_runaway:
+                cold_emergency = await self._handle_cold_emergency(canopy_temp)
+            if not thermal_runaway and not cold_emergency:
+                # Neither emergency active this tick: release the light cap.
+                # (Left untouched while canopy_temp is unknown, so a sensor
+                # dropout mid-emergency cannot turn the light back up.)
+                self._coord._light_safety_cap_pct = None
+
         # 3.3: dew point / condensation prediction — hard override, "always
         # wins" like thermal runaway. Needs both readings to compute a gap;
         # silently skipped (not treated as a dropout) if either is missing.
         dew_point_risk = False
-        if upper_temp is not None and upper_rh is not None:
+        if tent_controlled and upper_temp is not None and upper_rh is not None:
             dew_point_risk = await self._handle_dew_point_risk(upper_temp, upper_rh)
 
         # ── Zone 1 heater over-temp cutoff ────────────────────────────────────
@@ -2292,16 +2508,19 @@ class ClimateEngine:
             await self._check_zone1_heater_cutoff(canopy_temp)
 
         # ── Exhaust fan ───────────────────────────────────────────────────────
-        exhaust_pct = await self._control_exhaust(
-            leaf_vpd=leaf_vpd,
-            canopy_temp=canopy_temp,
-            upper_enthalpy=upper_enthalpy,
-            lung_enthalpy=lung_enthalpy,
-            sensor_dropout=sensor_dropout,
-            lights_on=lights_on,
-            thermal_runaway=thermal_runaway,
-            dew_point_risk=dew_point_risk,
-        )
+        exhaust_pct: Optional[float] = None
+        if tent_controlled:
+            exhaust_pct = await self._control_exhaust(
+                leaf_vpd=leaf_vpd,
+                canopy_temp=canopy_temp,
+                upper_enthalpy=upper_enthalpy,
+                lung_enthalpy=lung_enthalpy,
+                sensor_dropout=sensor_dropout,
+                lights_on=lights_on,
+                thermal_runaway=thermal_runaway,
+                dew_point_risk=dew_point_risk,
+                cold_emergency=cold_emergency,
+            )
 
         # ── Zone control (skip if dropout or thermal runaway for safety) ───────
         zone1_heater_on = False
@@ -2319,7 +2538,7 @@ class ClimateEngine:
         zone2_dehumid_on = False
         zone2_reverse_cycle_mode: Optional[str] = None
 
-        if not sensor_dropout and not thermal_runaway:
+        if not sensor_dropout and not thermal_runaway and not cold_emergency:
             # ── Zone 1 — Conditioning Room (flag-gated) ───────────────────────
             if self._conditioning_room_enabled():
                 z1_is_rc = bool(self._get(CONF_ZONE1_IS_REVERSE_CYCLE, False))
@@ -2402,25 +2621,27 @@ class ClimateEngine:
                     else:
                         zone1_backup_heater_on = False
 
-            # ── Zone 2 — Primary Grow Space (always active in both topologies) ─
-            z2_is_rc = bool(self._get(CONF_ZONE2_IS_REVERSE_CYCLE, False))
-            zone2_reverse_cycle_mode = await self._control_zone(
-                zone=self._z2,
-                zone_label="zone2",
-                current_temp=upper_temp,
-                leaf_vpd=leaf_vpd,
-                heater_id=self._get(CONF_ZONE2_HEATER),
-                ac_id=self._get(CONF_ZONE2_AC),
-                humid_id=self._get(CONF_ZONE2_HUMIDIFIER),
-                dehumid_id=self._get(CONF_ZONE2_DEHUMIDIFIER),
-                is_reverse_cycle=z2_is_rc,
-                reverse_cycle_id=self._get(CONF_ZONE2_REVERSE_CYCLE),
-                enable_heat_cutoff=False,
-            )
-            zone2_heater_on = self._z2.heater_on
-            zone2_ac_on = self._z2.ac_on
-            zone2_humid_on = self._z2.humid_on
-            zone2_dehumid_on = self._z2.dehumid_on
+            # ── Zone 2 — Primary Grow Space (always active in both topologies,
+            #    except Monitor-only tent mode, which touches none of its gear) ─
+            if tent_controlled:
+                z2_is_rc = bool(self._get(CONF_ZONE2_IS_REVERSE_CYCLE, False))
+                zone2_reverse_cycle_mode = await self._control_zone(
+                    zone=self._z2,
+                    zone_label="zone2",
+                    current_temp=upper_temp,
+                    leaf_vpd=leaf_vpd,
+                    heater_id=self._get(CONF_ZONE2_HEATER),
+                    ac_id=self._get(CONF_ZONE2_AC),
+                    humid_id=self._get(CONF_ZONE2_HUMIDIFIER),
+                    dehumid_id=self._get(CONF_ZONE2_DEHUMIDIFIER),
+                    is_reverse_cycle=z2_is_rc,
+                    reverse_cycle_id=self._get(CONF_ZONE2_REVERSE_CYCLE),
+                    enable_heat_cutoff=False,
+                )
+                zone2_heater_on = self._z2.heater_on
+                zone2_ac_on = self._z2.ac_on
+                zone2_humid_on = self._z2.humid_on
+                zone2_dehumid_on = self._z2.dehumid_on
 
             # ── Drying zone control (flag-gated) ───────────────────────────────
             if self._drying_environment_enabled():
@@ -2443,17 +2664,19 @@ class ClimateEngine:
                 self._light_leak_start = None
                 self._light_leak_alerted = False
 
-            # ── Stratification check ───────────────────────────────────────────
-            await self._check_stratification(
-                upper_temp=upper_temp,
-                lower_temp=lower_temp,
-                upper_rh=upper_rh,
-                lower_rh=lower_rh,
-            )
+            # ── Stratification check (drives tent fans — control mode only) ───
+            if tent_controlled:
+                await self._check_stratification(
+                    upper_temp=upper_temp,
+                    lower_temp=lower_temp,
+                    upper_rh=upper_rh,
+                    lower_rh=lower_rh,
+                )
 
         return {
             "exhaust_pct": exhaust_pct,
             "thermal_runaway": thermal_runaway,
+            "cold_emergency": cold_emergency,
             # Outdoor conditions — local weather station override applied if
             # mapped (see _outdoor_temp_c/_outdoor_rh_pct), exposed for the
             # dashboard's Ambient/Outdoor card via sensor.py.

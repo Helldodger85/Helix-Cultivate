@@ -61,6 +61,7 @@ def fake_coord(monkeypatch):
     coord.stage_manager.current_stage = STAGE_EARLY_VEG
     coord.light_intensity_pct = 100.0
     coord._light_applied_pct = 0.0
+    coord._light_safety_cap_pct = None  # no emergency cap by default
     coord._light_off_since = None
     coord._hid_restrike_delay_logged = False
     coord.hass = MagicMock()

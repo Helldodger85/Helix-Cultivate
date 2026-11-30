@@ -115,6 +115,14 @@ def mock_coord():
     # would return a truthy child Mock and silently skip the "not yet
     # alerted" branch these guards depend on).
     coord._thermal_runaway_alerted = False
+    coord._cold_emergency_active = False
+    coord._cold_emergency_alerted = False
+    coord._tent_hot_alerted = False
+    coord._tent_cold_alerted = False
+    coord._tent_exhaust_override_active = False
+    coord._tent_exhaust_prior = None
+    coord._light_safety_cap_pct = None
+    coord._light_applied_pct = 80.0
     coord._sensor_dropout_alerted = False
     coord._appliance_dropout_alerted = {}
 

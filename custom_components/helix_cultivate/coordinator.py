@@ -18,6 +18,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_TENT_MODE,
+    TENT_MODE_FULL,
+    TENT_MODE_MONITOR,
     BREEZE_INTERVAL_MAX_SEC,
     BREEZE_INTERVAL_MIN_SEC,
     CONF_DLI_SENSOR,
@@ -451,6 +454,23 @@ class HelixCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the DLI estimation fallback so ramp windows integrate against real
         # applied brightness rather than a binary on/off assumption.
         self._light_applied_pct: float = 0.0
+        # Safety emergency state (thermal runaway / cold emergency). Declared
+        # here so a restart that lands mid-emergency cannot hit an unset
+        # attribute on the first tick.
+        self._thermal_runaway_alerted: bool = False
+        self._cold_emergency_active: bool = False
+        self._cold_emergency_alerted: bool = False
+        # Monitor-only tent mode: once-per-episode alert guards.
+        self._tent_hot_alerted: bool = False
+        self._tent_cold_alerted: bool = False
+        # Monitor-only exception: exhaust forced to 100% during a hot runaway,
+        # with the fan's prior state remembered so it can be put back.
+        self._tent_exhaust_override_active: bool = False
+        self._tent_exhaust_prior: Optional[dict[str, Any]] = None
+        # Upper bound on grow-light output while an emergency is active
+        # (0.0 = fully off during thermal runaway; the held level during a
+        # cold emergency so the light is never raised). None = no cap.
+        self._light_safety_cap_pct: Optional[float] = None
         # Continuous off-duration tracking for the HID/ballast hot-restrike
         # lockout — set the moment the entity is observed off (by us or
         # anyone else), cleared the moment it's observed on. Reused
@@ -963,6 +983,11 @@ class HelixCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         off_minutes = (on_minutes + hours * 60.0) % (24 * 60)
         return (off_minutes - now_minutes) % (24 * 60)
 
+    def tent_controlled(self) -> bool:
+        """True when Helix may drive the tent's gear (Full control); False in
+        Monitor-only mode, where tent actuators must never be touched."""
+        return self._get(CONF_TENT_MODE, TENT_MODE_FULL) != TENT_MODE_MONITOR
+
     async def _apply_grow_light_schedule(self, light_id: str, applied_pct: float) -> None:
         """Push a schedule-computed brightness to the grow light entity.
 
@@ -971,6 +996,15 @@ class HelixCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         bypassed — applies to scheduled transitions and any other caller
         that routes through here alike.
         """
+        if not self.tent_controlled():
+            return
+        # Safety cap: the schedule runs before the engine each tick, so
+        # without this it would re-light the grow light every tick during an
+        # emergency and the engine would then have to switch it off again.
+        cap = self._light_safety_cap_pct
+        if cap is not None and applied_pct > cap:
+            applied_pct = cap
+
         state = self.hass.states.get(light_id)
         currently_on = state is not None and state.state == "on"
 
@@ -1027,6 +1061,8 @@ class HelixCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _control_light_schedule(self) -> None:
         """Drive the grow-light on/off/ramp schedule for this tick."""
+        if not self.tent_controlled():
+            return
         light_id: Optional[str] = self._get(CONF_ZONE2_GROW_LIGHT)
         if not light_id:
             self._light_applied_pct = 0.0
@@ -1138,6 +1174,8 @@ class HelixCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _light_schedule_multiplier) or Targeted (its own independent
         stage-gated schedule).
         """
+        if not self.tent_controlled():
+            return
         light_id: Optional[str] = self._get(CONF_ZONE2_SUPPLEMENTAL_LIGHT)
         if not light_id:
             self._supplemental_applied_pct = 0.0
@@ -1729,6 +1767,8 @@ class HelixCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _apply_fan_speed_to_tier(self, tier: str, speed_pct: float) -> None:
         """Send a unified speed command to all fans in a tier."""
+        if not self.tent_controlled():
+            return
         if not self._is_fan_tier_enabled(tier):
             return
         fan_ids = self._get_tier_fans(tier)

@@ -29,10 +29,13 @@ from .const import (
     SELECT_LOWER_FAN_CONTROL,
     SELECT_MID_FAN_CONTROL,
     SELECT_PROGRESSION_MODE,
+    SELECT_TENT_MODE,
     SELECT_TOPOLOGY,
     SELECT_UPPER_FAN_CONTROL,
     STAGE_LABELS,
     STAGE_SEQUENCE,
+    TENT_MODE_LABELS,
+    TENT_MODE_OPTIONS,
     TOPOLOGY_LABELS,
     TOPOLOGY_OPTIONS,
 )
@@ -70,7 +73,32 @@ def _stage_setter() -> Callable[["HelixCoordinator", str], None]:
     return _set
 
 
+def _tent_mode_setter() -> Callable[["HelixCoordinator", str], None]:
+    """Persist the tent mode and reset the monitor-only alert state so a
+    switch in either direction starts from a clean slate."""
+
+    def _set(c: "HelixCoordinator", v: str) -> None:
+        c._config["tent_mode"] = v
+        c.queue_option_write("tent_mode", v)
+        c._tent_hot_alerted = False
+        c._tent_cold_alerted = False
+        c._tent_exhaust_override_active = False
+        c._tent_exhaust_prior = None
+
+    return _set
+
+
 SELECT_DESCRIPTIONS: tuple[HelixSelectDescription, ...] = (
+    # ── Tent mode (control vs monitor-only) ──────────────────────────────────
+    HelixSelectDescription(
+        key=SELECT_TENT_MODE,
+        name="Tent Mode",
+        icon="mdi:tent",
+        options_list=TENT_MODE_OPTIONS,
+        label_map=TENT_MODE_LABELS,
+        value_fn=lambda c: c._config.get("tent_mode", "full_control"),
+        set_fn=_tent_mode_setter(),
+    ),
     # ── Topology ──────────────────────────────────────────────────────────────
     HelixSelectDescription(
         key=SELECT_TOPOLOGY,

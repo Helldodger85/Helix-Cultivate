@@ -411,6 +411,7 @@ class HelixSensor(CoordinatorEntity[HelixCoordinator], SensorEntity):
 
         if key == "exhaust_speed":
             attrs["thermal_runaway_active"] = climate.get("thermal_runaway", False)
+            attrs["cold_emergency_active"] = climate.get("cold_emergency", False)
             attrs["lights_on"] = climate.get("lights_on", False)
             attrs["mid_canopy_sensor_enabled"] = climate.get("mid_canopy_sensor_enabled", True)
             attrs["lower_canopy_sensor_enabled"] = climate.get("lower_canopy_sensor_enabled", True)

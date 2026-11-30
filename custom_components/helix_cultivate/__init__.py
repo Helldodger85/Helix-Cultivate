@@ -66,6 +66,7 @@ VALID_STAGE_TARGET_KEYS: frozenset[str] = frozenset({
 # layer toggles saved from the same gear-icon hardware form. Extend this set
 # for future draft-style settings forms.
 VALID_SETTINGS_FIELD_KEYS: frozenset[str] = frozenset({
+    "tent_mode",
     "zone2_width_m", "zone2_depth_m", "zone2_height_m", "zone2_plant_count",
     "mid_canopy_sensor_enabled", "lower_canopy_sensor_enabled",
     "mid_canopy_fan_enabled", "lower_canopy_fan_enabled",
