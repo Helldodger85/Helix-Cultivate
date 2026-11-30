@@ -322,7 +322,8 @@
       "upper_fan_control": { "name": "Upper Canopy Fan Control Mode" },
       "mid_fan_control": { "name": "Mid Canopy Fan Control Mode" },
       "lower_fan_control": { "name": "Lower Canopy Fan Control Mode" },
-      "light_type": { "name": "Grow Light Type" }
+      "light_type": { "name": "Grow Light Type" },
+      "tent_mode": { "name": "Tent Mode" }
     }
   },
   "issues": {

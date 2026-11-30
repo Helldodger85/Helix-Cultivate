@@ -4,6 +4,36 @@ All notable changes to Helix Cultivate are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.7.0] - 2026-11-30
+
+Safety ceilings are now actually enforced for temperature, a cold-side emergency exists for the first time, and a new switchable Tent Mode lets Helix watch the Primary Grow Space without controlling it.
+
+### Added
+
+- **Cold emergency.** At or below the low temperature ceiling (`safety_low_temp_c`, default 15 °C) Helix forces all heating on (heaters, backup heater, reverse-cycle units switched to heat), turns discrete ACs off, holds exhaust at its minimum, and holds the grow light at its current level so it is never raised. It leaves the emergency 1 °C above the ceiling (hysteresis) and sends one critical notification per episode.
+- **Tent Mode select** (`select.helix_cultivate_tent_mode`: *Full control* / *Monitor only*), switchable at any time and persisted. In Monitor only, Helix never touches Primary Grow Space gear: Zone 2 climate appliances, exhaust, grow and supplemental lights, tent fans, breeze, stratification boost and the dew-point/high-temp-dim overrides are all skipped. The tent's own sensors are still read, and a hot or cold tent raises a once-per-episode critical alert saying nothing was changed. The Conditioning Room is unaffected.
+- **Monitor-only exhaust override.** The single exception to Monitor only: while the tent is at or above the thermal runaway ceiling, a mapped exhaust fan is forced to 100% (overriding AC Infinity), re-asserted every tick and held until the tent is 1 °C below the ceiling, after which the fan's previous speed (or off) is restored.
+- `cold_emergency` in the climate state and a `cold_emergency_active` attribute on the exhaust speed sensor.
+
+### Changed
+
+- **Thermal runaway now forces cooling on instead of switching it off.** Previously both reverse-cycle units were turned *off* and no AC was commanded, while the alert claimed "all cooling engaged". Now reverse-cycle units switch to cool, discrete ACs turn on, the anti-short-cycle wait is overridden, and the critical alert includes an explicit warning naming the zones where compressor protection was overridden.
+- Thermal runaway holds the grow light off through a coordinator-level safety cap. The light schedule runs before the engine each tick and previously re-lit the light every tick for the engine to switch off again.
+
+### Fixed
+
+- A restart that landed while the canopy was already above the thermal runaway ceiling could raise an unset-attribute error on the first tick, aborting the control cycle before the exhaust was forced to 100%. The emergency flags are now initialised on the coordinator.
+
+### Known limitations
+
+- Humidity ceilings (`safety_high_rh_pct` / `safety_low_rh_pct`) are still not enforced; they are planned to follow the plant's growth phase. `_safety_check` remains unused for that reason.
+- There is no separate soft low-temperature warning stage yet, only the single low ceiling.
+- The Monitor-only exhaust override restores the fan's previous speed, not its AC Infinity mode.
+
+### Testing
+
+Added `tests/test_safety_ceilings.py` and `tests/test_tent_mode.py` covering forced cooling and compressor-override warnings, light capping, cold-emergency entry/hysteresis/notification, exhaust hold, Monitor-only gating of every tent actuator, the toggle in both directions, and the exhaust override with prior-speed restore. Full suite: 540 passing (up from 517).
+
 ## [1.6.1] - 2026-09-17
 
 Two real, user-reported bugs from v1.6.0, both root-caused by reading the actual code rather than guessing — neither turned out to be the pattern initially suspected.

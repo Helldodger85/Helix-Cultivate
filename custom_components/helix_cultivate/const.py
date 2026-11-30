@@ -761,6 +761,20 @@ NUMBER_SENSOR_DROPOUT_MIN: str = "sensor_dropout_min"
 NUMBER_ZONE1_RH_SETPOINT: str = "zone1_rh_setpoint"
 
 SELECT_TOPOLOGY: str = "topology"
+SELECT_TENT_MODE: str = "tent_mode"
+
+# Tent mode: whether Helix drives the Primary Grow Space (tent) gear. In
+# monitor-only mode every tent actuator (Zone 2 climate gear, exhaust, grow
+# and supplemental lights, tent fans/breeze) is left alone and the tent's
+# sensors are only watched (alerts, no actions). Switchable at any time.
+CONF_TENT_MODE: str = "tent_mode"
+TENT_MODE_FULL: str = "full_control"
+TENT_MODE_MONITOR: str = "monitor_only"
+TENT_MODE_OPTIONS: list[str] = [TENT_MODE_FULL, TENT_MODE_MONITOR]
+TENT_MODE_LABELS: dict[str, str] = {
+    TENT_MODE_FULL: "Full control",
+    TENT_MODE_MONITOR: "Monitor only",
+}
 SELECT_GROW_STAGE: str = "grow_stage"
 SELECT_PROGRESSION_MODE: str = "progression_mode"
 SELECT_CONTROL_ALGORITHM: str = "control_algorithm"
